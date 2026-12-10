@@ -136,15 +136,38 @@ Return ONLY valid JSON. No markdown, no explanation outside the JSON.`,
   const jsonMatch = raw.match(/\{[\s\S]*\}/);
   if (!jsonMatch) return { type: "answer", text: raw.trim() || "I couldn't understand that." };
 
-  const parsed = JSON.parse(jsonMatch[0]);
-
-  if (parsed.type === "answer") {
-    return { type: "answer", text: parsed.text ?? "" };
+  let parsed: { type?: unknown; text?: unknown; edits?: unknown };
+  try {
+    parsed = JSON.parse(jsonMatch[0]);
+  } catch {
+    throw new AIFormatError();
   }
 
-  const edits = (parsed.edits ?? []) as Omit<ProposedEdit, "id">[];
-  return {
-    type: "edits",
-    edits: edits.map((e, i) => ({ ...e, id: `edit-${Date.now()}-${i}` })),
-  };
+  if (parsed.type === "answer") {
+    return { type: "answer", text: typeof parsed.text === "string" ? parsed.text : "" };
+  }
+
+  // Keep only well-formed edits; the model occasionally drops or mistypes a field.
+  const stamp = Date.now();
+  const edits = (Array.isArray(parsed.edits) ? parsed.edits : [])
+    .filter(
+      (e): e is Record<string, unknown> =>
+        !!e && typeof e === "object" && typeof e.original === "string" && e.original.trim() !== "" && typeof e.replacement === "string"
+    )
+    .map((e, i): ProposedEdit => ({
+      id: `edit-${stamp}-${i}`,
+      section: typeof e.section === "string" ? e.section : "Edit",
+      operation: e.operation === "insert_after" ? "insert_after" : "replace",
+      original: e.original as string,
+      replacement: e.replacement as string,
+      reason: typeof e.reason === "string" ? e.reason : "",
+    }));
+  return { type: "edits", edits };
+}
+
+/** The model's reply wasn't valid JSON. */
+export class AIFormatError extends Error {
+  constructor() {
+    super("The AI reply couldn't be read");
+  }
 }

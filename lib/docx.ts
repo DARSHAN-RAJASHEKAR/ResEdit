@@ -10,40 +10,202 @@ function stripXml(text: string): string {
   return text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
 }
 
+/* ---------------------------------------------------------------- Checking an upload */
+
+// A .docx is a zip file. These limits stop a small upload that unzips to gigabytes (a "zip bomb")
+// from exhausting the server's memory. Real resumes, images included, are far below them.
+const MAX_UNZIPPED_BYTES = 60 * 1024 * 1024;
+const MAX_DOCUMENT_XML_BYTES = 15 * 1024 * 1024;
+const MAX_ZIP_ENTRIES = 2000;
+
+type ZipEntry = { dir?: boolean; _data?: { uncompressedSize?: number } };
+
+/** Returns a message for the user if the file isn't a Word document we can safely open, else null. */
+export function checkDocx(buffer: Buffer): string | null {
+  const unreadable = "This file couldn't be opened as a Word document. Open it in Word, save it as .docx and try again.";
+  let zip: PizZip;
+  try {
+    zip = new PizZip(buffer);
+  } catch {
+    return unreadable;
+  }
+  const entries = Object.entries(zip.files as Record<string, ZipEntry>);
+  if (entries.length > MAX_ZIP_ENTRIES) return unreadable;
+
+  let total = 0;
+  for (const [, entry] of entries) {
+    const size = entry._data?.uncompressedSize;
+    // Sizes come from the zip headers, before anything is unzipped.
+    if (!entry.dir && typeof size !== "number") return unreadable;
+    total += size ?? 0;
+  }
+  const doc = zip.files["word/document.xml"] as ZipEntry | undefined;
+  if (!doc) return unreadable;
+  if (total > MAX_UNZIPPED_BYTES || (doc._data?.uncompressedSize ?? 0) > MAX_DOCUMENT_XML_BYTES) {
+    return "This document is too large to edit. Remove large images or extra pages and try again.";
+  }
+  return null;
+}
+
+/* ---------------------------------------------------------------- Reading text */
+
+interface LinkInfo {
+  shell: Element; // the w:hyperlink element without its runs (keeps r:id / w:anchor)
+  rPr: Node | null; // the link's own run style (usually blue and underlined)
+  text: string;
+}
+
 interface TextSegment {
   text: string;
   bold: boolean;
+  link?: LinkInfo;
 }
 
+/** Splits "**bold** plain" into segments. A single * is kept as text. */
 function parseSegments(text: string): TextSegment[] {
   const segments: TextSegment[] = [];
-  const regex = /\*\*([\s\S]*?)\*\*|([^*]+)/g;
+  const regex = /\*\*([\s\S]*?)\*\*|([\s\S]+?)(?=\*\*|$)/g;
   let match;
   while ((match = regex.exec(text)) !== null) {
-    if (match[1] !== undefined && match[1]) {
-      segments.push({ text: match[1], bold: true });
-    } else if (match[2] !== undefined && match[2]) {
-      segments.push({ text: match[2], bold: false });
-    }
+    if (match[1]) segments.push({ text: match[1], bold: true });
+    else if (match[2]) segments.push({ text: match[2], bold: false });
+    if (match[0] === "") regex.lastIndex++;
   }
   return segments;
 }
 
+/**
+ * The visible text of a paragraph or run. Tabs and line breaks become \t and \n, so a line like
+ * "Analyst, Northgate⇥2021" doesn't read as "Northgate2021". Field codes (w:instrText) and deleted
+ * tracked changes (w:delText) are hidden in Word, so they're skipped.
+ */
 function extractTextFromNode(node: Node): string {
+  if (node.nodeType !== 1) return ""; // text outside w:t is only XML whitespace
+  const el = node as Element;
+  switch (el.tagName) {
+    case "w:t":
+      return el.textContent || "";
+    case "w:tab":
+    case "w:ptab":
+      return "\t";
+    case "w:br":
+    case "w:cr":
+      return "\n";
+    case "w:instrText":
+    case "w:delText":
+    case "w:rPr":
+    case "w:pPr":
+      return "";
+  }
   let text = "";
-  if (node.nodeType === 3) { // TEXT_NODE
-    text += node.nodeValue || "";
-  } else if (node.nodeType === 1) { // ELEMENT_NODE
-    const el = node as Element;
-    if (el.tagName === "w:t") {
-      text += el.textContent || "";
-    } else {
-      for (let i = 0; i < el.childNodes.length; i++) {
-        text += extractTextFromNode(el.childNodes[i]);
-      }
+  for (let i = 0; i < el.childNodes.length; i++) text += extractTextFromNode(el.childNodes[i]);
+  return text;
+}
+
+function insideHyperlink(el: Element): boolean {
+  for (let p = el.parentNode; p; p = p.parentNode) {
+    if ((p as Element).tagName === "w:hyperlink") return true;
+    if ((p as Element).tagName === "w:p") return false;
+  }
+  return false;
+}
+
+/** The style for new text: the first ordinary run with text, so a leading link doesn't style the whole line. */
+function baseRunProps(pNode: Element): Node | null {
+  const runs = pNode.getElementsByTagName("w:r");
+  let fallback: Element | null = null;
+  for (let i = 0; i < runs.length; i++) {
+    const run = runs[i];
+    if (!fallback) fallback = run;
+    if (!insideHyperlink(run) && extractTextFromNode(run).trim()) {
+      const rPr = run.getElementsByTagName("w:rPr")[0];
+      return rPr ? rPr.cloneNode(true) : null;
     }
   }
-  return text;
+  const rPr = fallback?.getElementsByTagName("w:rPr")[0];
+  return rPr ? rPr.cloneNode(true) : null;
+}
+
+function collectLinks(pNode: Element): LinkInfo[] {
+  const links: LinkInfo[] = [];
+  const nodes = pNode.getElementsByTagName("w:hyperlink");
+  for (let i = 0; i < nodes.length; i++) {
+    const h = nodes[i];
+    const text = extractTextFromNode(h);
+    if (!text.trim()) continue;
+    const rPr = h.getElementsByTagName("w:r")[0]?.getElementsByTagName("w:rPr")[0];
+    links.push({ shell: h.cloneNode(false) as Element, rPr: rPr ? rPr.cloneNode(true) : null, text });
+  }
+  return links;
+}
+
+/** Puts each link back around its text, if that text is still in the new line. */
+function attachLinks(segments: TextSegment[], links: LinkInfo[]): TextSegment[] {
+  let out = segments;
+  for (const link of links) {
+    const next: TextSegment[] = [];
+    let placed = false;
+    for (const seg of out) {
+      const at = placed || seg.link ? -1 : seg.text.indexOf(link.text);
+      if (at < 0) {
+        next.push(seg);
+        continue;
+      }
+      placed = true;
+      if (at > 0) next.push({ ...seg, text: seg.text.slice(0, at) });
+      next.push({ ...seg, text: link.text, link });
+      const rest = seg.text.slice(at + link.text.length);
+      if (rest) next.push({ ...seg, text: rest });
+    }
+    out = next;
+  }
+  return out;
+}
+
+/** One w:r for a segment, with tabs and line breaks as Word elements. */
+function makeRun(doc: Document, segment: TextSegment, baseRPr: Node | null): Element {
+  const rNode = doc.createElement("w:r");
+  const style = segment.link?.rPr ?? baseRPr;
+  const rPrNode = style ? (style.cloneNode(true) as Element) : segment.bold ? doc.createElement("w:rPr") : null;
+
+  if (rPrNode) {
+    const toRemove: Element[] = [];
+    for (let i = 0; i < rPrNode.childNodes.length; i++) {
+      const child = rPrNode.childNodes[i] as Element;
+      if (child.tagName === "w:b" || child.tagName === "w:bCs") toRemove.push(child);
+    }
+    toRemove.forEach((c) => rPrNode.removeChild(c));
+    if (segment.bold) {
+      rPrNode.appendChild(doc.createElement("w:b"));
+      rPrNode.appendChild(doc.createElement("w:bCs"));
+    }
+    rNode.appendChild(rPrNode);
+  }
+
+  for (const part of segment.text.split(/(\t|\n)/)) {
+    if (part === "\t") rNode.appendChild(doc.createElement("w:tab"));
+    else if (part === "\n") rNode.appendChild(doc.createElement("w:br"));
+    else if (part) {
+      const tNode = doc.createElement("w:t");
+      if (/^\s|\s$/.test(part)) tNode.setAttribute("xml:space", "preserve");
+      tNode.appendChild(doc.createTextNode(part));
+      rNode.appendChild(tNode);
+    }
+  }
+  return rNode;
+}
+
+function appendSegments(doc: Document, parent: Element, segments: TextSegment[], baseRPr: Node | null) {
+  for (const segment of segments) {
+    const run = makeRun(doc, segment, baseRPr);
+    if (segment.link) {
+      const h = segment.link.shell.cloneNode(false) as Element;
+      h.appendChild(run);
+      parent.appendChild(h);
+    } else {
+      parent.appendChild(run);
+    }
+  }
 }
 
 function isRunBold(runEl: Element): boolean {
@@ -107,121 +269,53 @@ export async function docxToHtml(buffer: Buffer): Promise<string> {
   return result.value;
 }
 
+/* ---------------------------------------------------------------- Editing */
+
+/** Replaces a paragraph's text, keeping its paragraph style, its base run style and its links. */
 function rebuildParagraphNode(doc: Document, pNode: Element, newText: string): Element {
-  // Save paragraph properties (w:pPr)
-  const pPrs = pNode.getElementsByTagName("w:pPr");
-  const pPr = pPrs.length > 0 ? pPrs[0].cloneNode(true) : null;
+  const pPr = pNode.getElementsByTagName("w:pPr")[0]?.cloneNode(true) ?? null;
+  const baseRPr = baseRunProps(pNode);
+  const links = collectLinks(pNode);
 
-  // Find a base run properties (w:rPr) to use for new runs
-  let baseRPr: Node | null = null;
-  const runs = pNode.getElementsByTagName("w:r");
-  if (runs.length > 0) {
-    const rPrs = runs[0].getElementsByTagName("w:rPr");
-    if (rPrs.length > 0) {
-      baseRPr = rPrs[0].cloneNode(true);
-    }
-  }
+  while (pNode.firstChild) pNode.removeChild(pNode.firstChild);
+  if (pPr) pNode.appendChild(pPr);
 
-  // Clear existing children
-  while (pNode.firstChild) {
-    pNode.removeChild(pNode.firstChild);
-  }
-
-  // Append pPr back
-  if (pPr) {
-    pNode.appendChild(pPr);
-  }
-
-  const segments = parseSegments(newText);
-
-  for (const segment of segments) {
-    const rNode = doc.createElement("w:r");
-
-    // Setup rPr
-    let rPrNode: Element | null = null;
-    if (baseRPr) {
-      rPrNode = baseRPr.cloneNode(true) as Element;
-    } else if (segment.bold) {
-      rPrNode = doc.createElement("w:rPr");
-    }
-
-    if (rPrNode) {
-      // Remove any existing w:b and w:bCs
-      let toRemove: Element[] = [];
-      for (let i = 0; i < rPrNode.childNodes.length; i++) {
-        const child = rPrNode.childNodes[i] as Element;
-        if (child.tagName === "w:b" || child.tagName === "w:bCs") {
-          toRemove.push(child);
-        }
-      }
-      toRemove.forEach(c => rPrNode!.removeChild(c));
-
-      if (segment.bold) {
-        rPrNode.appendChild(doc.createElement("w:b"));
-        rPrNode.appendChild(doc.createElement("w:bCs"));
-      }
-      rNode.appendChild(rPrNode);
-    }
-
-    const tNode = doc.createElement("w:t");
-    if (segment.text.startsWith(" ") || segment.text.endsWith(" ")) {
-      tNode.setAttribute("xml:space", "preserve");
-    }
-    tNode.appendChild(doc.createTextNode(segment.text));
-    rNode.appendChild(tNode);
-
-    pNode.appendChild(rNode);
-  }
-
+  appendSegments(doc, pNode, attachLinks(parseSegments(newText), links), baseRPr);
   return pNode;
 }
 
+/** A new paragraph styled like the one it follows (list style, spacing, indent, font). */
 function createParagraphNode(doc: Document, anchorNode: Element, text: string): Element {
   const newP = doc.createElement("w:p");
-
-  // Clone paragraph properties (list style, spacing, indent) from anchor
-  const pPrs = anchorNode.getElementsByTagName("w:pPr");
-  if (pPrs.length > 0) {
-    newP.appendChild(pPrs[0].cloneNode(true));
-  }
-
-  // Clone run properties (font, size) from anchor's first run
-  let baseRPr: Node | null = null;
-  const runs = anchorNode.getElementsByTagName("w:r");
-  if (runs.length > 0) {
-    const rPrs = runs[0].getElementsByTagName("w:rPr");
-    if (rPrs.length > 0) baseRPr = rPrs[0].cloneNode(true);
-  }
-
-  const segments = parseSegments(text);
-  for (const segment of segments) {
-    const rNode = doc.createElement("w:r");
-    let rPrNode = baseRPr ? (baseRPr.cloneNode(true) as Element) : null;
-
-    if (rPrNode) {
-      const toRemove: Element[] = [];
-      for (let i = 0; i < rPrNode.childNodes.length; i++) {
-        const child = rPrNode.childNodes[i] as Element;
-        if (child.tagName === "w:b" || child.tagName === "w:bCs") toRemove.push(child);
-      }
-      toRemove.forEach((c) => rPrNode!.removeChild(c));
-      if (segment.bold) {
-        rPrNode.appendChild(doc.createElement("w:b"));
-        rPrNode.appendChild(doc.createElement("w:bCs"));
-      }
-      rNode.appendChild(rPrNode);
-    }
-
-    const tNode = doc.createElement("w:t");
-    if (segment.text.startsWith(" ") || segment.text.endsWith(" ")) {
-      tNode.setAttribute("xml:space", "preserve");
-    }
-    tNode.appendChild(doc.createTextNode(segment.text));
-    rNode.appendChild(tNode);
-    newP.appendChild(rNode);
-  }
-
+  const pPr = anchorNode.getElementsByTagName("w:pPr")[0];
+  if (pPr) newP.appendChild(pPr.cloneNode(true));
+  appendSegments(doc, newP, parseSegments(text), baseRunProps(anchorNode));
   return newP;
+}
+
+// A partial match shorter than this ("Python", "Excel") could sit in many lines, so it isn't used.
+const MIN_PARTIAL_MATCH = 12;
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * The one paragraph an edit points at: a paragraph whose whole text matches, or else the only
+ * paragraph that contains a long enough piece of it. Returns null when it's missing or ambiguous,
+ * so an edit is never applied to the wrong line.
+ */
+function findParagraph(doc: Document, normOriginal: string): { node: Element; exact: boolean } | null {
+  if (!normOriginal) return null;
+  const paragraphs = doc.getElementsByTagName("w:p");
+  const partial: Element[] = [];
+  for (let i = 0; i < paragraphs.length; i++) {
+    const node = paragraphs[i];
+    const normText = normalize(extractTextFromNode(node));
+    if (normText === normOriginal) return { node, exact: true };
+    if (normOriginal.length >= MIN_PARTIAL_MATCH && normText.includes(normOriginal)) partial.push(node);
+  }
+  return partial.length === 1 ? { node: partial[0], exact: false } : null;
 }
 
 export function applyEdit(
@@ -232,55 +326,32 @@ export function applyEdit(
 ): { buffer: Buffer; applied: boolean } {
   const zip = new PizZip(buffer);
   const xml = zip.files["word/document.xml"].asText();
-
-  const parser = new DOMParser();
-  const doc = parser.parseFromString(xml, "text/xml");
-  let applied = false;
+  const doc = new DOMParser().parseFromString(xml, "text/xml");
 
   const cleanedOriginal = stripXml(original).replace(/\*\*/g, "");
-  const normOriginal = normalize(cleanedOriginal);
+  const match = findParagraph(doc, normalize(cleanedOriginal));
+  if (!match) return { buffer, applied: false };
 
-  const paragraphs = doc.getElementsByTagName("w:p");
-  for (let i = 0; i < paragraphs.length; i++) {
-    if (applied) break;
-
-    const pNode = paragraphs[i];
-    const text = extractTextFromNode(pNode);
-    const normText = normalize(text);
-
-    if (normText === normOriginal || normText.includes(normOriginal)) {
-      applied = true;
-
-      if (operation === "insert_after") {
-        const newP = createParagraphNode(doc, pNode, replacement);
-        pNode.parentNode?.insertBefore(newP, pNode.nextSibling);
-      } else {
-        if (normText === normOriginal) {
-          if (replacement.trim() === "") {
-            pNode.parentNode?.removeChild(pNode);
-          } else {
-            rebuildParagraphNode(doc, pNode, replacement);
-          }
-        } else {
-          const newText = text.replace(cleanedOriginal.trim(), replacement.replace(/\*\*/g, ""));
-          if (newText.trim() === "") {
-            pNode.parentNode?.removeChild(pNode);
-          } else {
-            rebuildParagraphNode(doc, pNode, newText);
-          }
-        }
-      }
+  const pNode = match.node;
+  if (operation === "insert_after") {
+    if (!replacement.trim()) return { buffer, applied: false };
+    pNode.parentNode?.insertBefore(createParagraphNode(doc, pNode, replacement), pNode.nextSibling);
+  } else {
+    let newText = replacement;
+    if (!match.exact) {
+      // Replace only the matched piece; the gaps may be spaces, tabs or line breaks in the file.
+      const text = extractTextFromNode(pNode);
+      const pattern = new RegExp(cleanedOriginal.trim().split(/\s+/).map(escapeRegExp).join("\\s+"));
+      newText = text.replace(pattern, () => replacement.replace(/\*\*/g, ""));
+      if (newText === text) return { buffer, applied: false };
+    }
+    if (newText.replace(/\*\*/g, "").trim() === "") {
+      pNode.parentNode?.removeChild(pNode);
+    } else {
+      rebuildParagraphNode(doc, pNode, newText);
     }
   }
 
-  if (applied) {
-    const serializer = new XMLSerializer();
-    const newXml = serializer.serializeToString(doc);
-    zip.file("word/document.xml", newXml);
-  }
-
-  return {
-    buffer: Buffer.from(zip.generate({ type: "nodebuffer" })),
-    applied,
-  };
+  zip.file("word/document.xml", new XMLSerializer().serializeToString(doc));
+  return { buffer: Buffer.from(zip.generate({ type: "nodebuffer" })), applied: true };
 }

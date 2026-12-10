@@ -199,7 +199,7 @@ export default function HeroCollage() {
       <div
         className="rl-collage__stage"
         role="img"
-        aria-label="ResEdit examples: a shorter summary, a new bullet point and a review, each shown as an edit with Accept and Reject"
+        aria-label="ResEdit AI examples: a shorter summary, a new bullet point and a review, each shown as an edit with Accept and Reject"
       >
         {SETS.map((Set, i) => (
           <div key={i} className={`rl-collage__set${i === on ? " is-on" : ""}`} aria-hidden="true">

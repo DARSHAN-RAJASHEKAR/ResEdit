@@ -20,6 +20,13 @@ const redis = new Redis({
 
 const SESSION_TTL = 60 * 60 * 2; // 2 hours
 
+const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/** Session IDs are random UUIDs (crypto.randomUUID); anything else is rejected before Redis. */
+export function isSessionId(id: unknown): id is string {
+  return typeof id === "string" && SESSION_ID.test(id);
+}
+
 function sessionKey(id: string) {
   return `resume:session:${id}`;
 }

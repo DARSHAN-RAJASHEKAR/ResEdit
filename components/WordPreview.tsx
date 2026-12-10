@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { safeLinkTarget, sanitizeResumeHtml } from "@/lib/safeHtml";
 
 export interface Highlight {
   texts: string[];
@@ -68,6 +69,7 @@ export default function WordPreview({ sessionId, version, fallbackHtml, highligh
   const simpleRef = useRef<HTMLDivElement>(null);
   const [mode, setMode] = useState<PreviewMode>("loading");
   const [renderedVersion, setRenderedVersion] = useState(-1);
+  const safeFallbackHtml = useMemo(() => sanitizeResumeHtml(fallbackHtml), [fallbackHtml]);
 
   useEffect(() => {
     onModeChange?.(mode);
@@ -98,6 +100,8 @@ export default function WordPreview({ sessionId, version, fallbackHtml, highligh
           renderComments: false,
         });
         if (cancelled || !hostRef.current) return;
+        // Links come from the uploaded file: drop any that could run code.
+        next.querySelectorAll("a").forEach(safeLinkTarget);
         hostRef.current.replaceChildren(next);
         fitToWidth(hostRef.current);
         setMode("word");
@@ -176,7 +180,7 @@ export default function WordPreview({ sessionId, version, fallbackHtml, highligh
             .resume-content table { width: 100%; border-collapse: collapse; margin-bottom: 0.75rem; }
             .resume-content td, .resume-content th { padding: 4px 6px; font-size: 0.95rem; text-align: left; }
           `}</style>
-          <div ref={simpleRef} className="resume-content" dangerouslySetInnerHTML={{ __html: fallbackHtml }} />
+          <div ref={simpleRef} className="resume-content" dangerouslySetInnerHTML={{ __html: safeFallbackHtml }} />
         </div>
       )}
     </>

@@ -6,3 +6,13 @@ html,
 body {
   height: 100%;
 }
+
+/* While a saved editing session is restored (see restoreScript in layout.tsx), keep the landing
+   page hidden so a refresh doesn't flash it. Reveal anyway after 3s in case the app fails to load. */
+html[data-restoring] body {
+  visibility: hidden;
+  animation: rs-reveal 0s 3s forwards;
+}
+@keyframes rs-reveal {
+  to { visibility: visible; }
+}

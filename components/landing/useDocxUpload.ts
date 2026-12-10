@@ -65,7 +65,7 @@ export function useDocxUpload(onUploaded: (sessionId: string, htmlPreview: strin
         const offline = e instanceof TypeError;
         setError(
           offline
-            ? "Couldn't reach ResEdit. Check your connection and try again."
+            ? "Couldn't reach ResEdit AI. Check your connection and try again."
             : e instanceof Error
               ? e.message
               : "The upload didn't finish. Try again."

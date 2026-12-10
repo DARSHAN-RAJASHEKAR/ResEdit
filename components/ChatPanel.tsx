@@ -226,7 +226,7 @@ export default function ChatPanel({
         sessionEnded();
         return;
       }
-      if (!res.ok || !data.type) throw new Error(data.error || "ResEdit couldn't answer that. Try again.");
+      if (!res.ok || !data.type) throw new Error(data.error || "ResEdit AI couldn't answer that. Try again.");
       onActivity?.();
 
       if (data.type === "answer") {
@@ -441,7 +441,7 @@ export default function ChatPanel({
       {/* Input Area */}
       <div className="p-4 border-t border-rs-line">
         <div className="flex items-end gap-2 bg-rs-surface2 border border-rs-line rounded-2xl p-2 focus-within:border-rs-accent/60 transition-colors">
-          <label htmlFor="chat-input" className="sr-only">Ask ResEdit for a change</label>
+          <label htmlFor="chat-input" className="sr-only">Ask ResEdit AI for a change</label>
           <textarea
             id="chat-input"
             ref={textareaRef}

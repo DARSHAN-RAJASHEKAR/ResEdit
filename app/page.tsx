@@ -5,8 +5,10 @@ import type { Highlight } from "@/components/WordPreview";
 import dynamic from "next/dynamic";
 import { Sparkles } from "lucide-react";
 import { SESSION_MS, chatStoreKey } from "@/lib/http";
+import FileUpload from "@/components/FileUpload";
 
-const FileUpload = dynamic(() => import("@/components/FileUpload"), { ssr: false });
+// The landing page is rendered on the server so search engines and link previews can read it.
+// The editor needs the browser (sessionStorage, the Word renderer), so it loads there only.
 const DocumentPreview = dynamic(() => import("@/components/DocumentPreview"), { ssr: false });
 const ChatPanel = dynamic(() => import("@/components/ChatPanel"), { ssr: false });
 
@@ -60,6 +62,12 @@ export default function Home() {
     }
     setReady(true);
   }, []);
+
+  // The script in layout.tsx hides the page while a saved session is restored; show it again
+  // once the editor is on screen, so a refresh doesn't flash the landing page.
+  useEffect(() => {
+    if (ready) document.documentElement.removeAttribute("data-restoring");
+  }, [ready]);
 
   useEffect(() => {
     if (!ready) return;
@@ -127,14 +135,13 @@ export default function Home() {
     setExpired(false);
   }
 
-  if (!ready) return null;
-
   if (!sessionId) {
     return <FileUpload onUploaded={handleUploaded} />;
   }
 
   return (
-    <div className="flex h-screen overflow-hidden bg-rs-bg text-rs-ink">
+    // data-clarity-mask: the resume and chat hold personal details, so Clarity never records their text.
+    <div className="flex h-screen overflow-hidden bg-rs-bg text-rs-ink" data-clarity-mask="true">
       {/* Document Preview — always behind on mobile, flex-1 on desktop */}
       <div className="flex-1 min-w-0 overflow-hidden">
         <DocumentPreview

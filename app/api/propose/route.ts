@@ -1,15 +1,17 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getSession, updateSession } from "@/lib/store";
+import { getSession, isSessionId, updateSession } from "@/lib/store";
 import { processCommand } from "@/lib/ai";
 
 export async function POST(req: NextRequest) {
-  const { sessionId, command } = await req.json();
+  const body = await req.json().catch(() => null);
+  const sessionId: unknown = body?.sessionId;
+  const command: unknown = body?.command;
 
-  if (!sessionId || !command) {
-    return NextResponse.json(
-      { error: "sessionId and command are required" },
-      { status: 400 }
-    );
+  if (typeof command !== "string" || !command.trim()) {
+    return NextResponse.json({ error: "Type what you'd like to change." }, { status: 400 });
+  }
+  if (!isSessionId(sessionId)) {
+    return NextResponse.json({ error: "Session not found" }, { status: 404 });
   }
 
   const session = await getSession(sessionId);
@@ -17,8 +19,14 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Session not found" }, { status: 404 });
   }
 
-  const documentText = session.annotatedParagraphs.join("\n");
-  const response = await processCommand(documentText, command, session.history);
+  let response;
+  try {
+    const documentText = session.annotatedParagraphs.join("\n");
+    response = await processCommand(documentText, command, session.history);
+  } catch (e) {
+    console.error("propose: AI request failed", e);
+    return NextResponse.json({ error: "ResEdit AI couldn't answer that. Try again." }, { status: 502 });
+  }
 
   // Summarise the AI response for history storage
   const assistantSummary =
@@ -26,13 +34,19 @@ export async function POST(req: NextRequest) {
       ? response.text
       : `Proposed ${response.edits.length} edit(s): ${response.edits.map((e) => e.reason).join("; ")}`;
 
-  updateSession(sessionId, {
-    history: [
-      ...session.history,
-      { role: "user", content: command },
-      { role: "assistant", content: assistantSummary },
-    ],
-  });
+  // Awaited: on Vercel the function can stop as soon as the response is sent.
+  try {
+    await updateSession(sessionId, {
+      history: [
+        ...session.history,
+        { role: "user", content: command },
+        { role: "assistant", content: assistantSummary },
+      ],
+    });
+  } catch (e) {
+    // The answer is still useful; the next request just won't remember this turn.
+    console.error("propose: couldn't save history", e);
+  }
 
   return NextResponse.json(response);
 }

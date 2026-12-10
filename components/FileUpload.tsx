@@ -32,7 +32,7 @@ const FAQ = [
   },
   {
     q: "Where does my resume go?",
-    a: "It's kept in a temporary session while you edit and deleted automatically 2 hours after your last change. Its text is sent to Claude Sonnet 4.6 through OpenRouter to write the edits.",
+    a: "It's kept in a temporary session while you edit and deleted automatically 2 hours after your last change. Its text is sent to Claude Sonnet 4.6 through OpenRouter to write the edits. We use Google Analytics and Microsoft Clarity to see how the site is used; the text of your resume and chat is hidden from them.",
   },
   {
     q: "Will my formatting change?",
@@ -204,7 +204,7 @@ export default function FileUpload({ onUploaded }: Props) {
           <a
             href="/"
             className="rl-logo"
-            aria-label="ResEdit, back to top"
+            aria-label="ResEdit AI, back to top"
             onClick={(e) => {
               // Scroll to the top and clear any #section from the address.
               e.preventDefault();
@@ -218,7 +218,7 @@ export default function FileUpload({ onUploaded }: Props) {
             <span className="rl-logo__mark" aria-hidden="true">
               <FileText />
             </span>
-            ResEdit
+            ResEdit AI
           </a>
           <nav className="rl-nav__links" aria-label="Page">
             <a href="#how" onClick={(e) => goToSection(e, "how")}>How it works</a>
@@ -264,7 +264,7 @@ export default function FileUpload({ onUploaded }: Props) {
           <div className="rl-wrap">
             <h2 id="how-h">Three steps from upload to download</h2>
             <p className="rl-section__lead">
-              You work on the resume you already have. ResEdit never rewrites the whole file at once.
+              You work on the resume you already have. ResEdit AI never rewrites the whole file at once.
             </p>
             <ol className="rl-steps">
               <li className="rl-card">
@@ -280,7 +280,7 @@ export default function FileUpload({ onUploaded }: Props) {
                 </div>
                 <span className="rl-card__n">1</span>
                 <h3>Upload your .docx</h3>
-                <p>Drop in your current resume. ResEdit reads every section and shows it as a page preview.</p>
+                <p>Drop in your current resume. ResEdit AI reads every section and shows it as a page preview.</p>
               </li>
               <li className="rl-card">
                 <div className="rl-card__ui" data-visual aria-hidden="true">
@@ -390,11 +390,18 @@ export default function FileUpload({ onUploaded }: Props) {
               <a href="#faq" onClick={(e) => goToSection(e, "faq")}>Questions</a>
             </nav>
             <p className="rl-closing__legal">
-              © {new Date().getFullYear()} ResEdit · Built using{" "}
+              © {new Date().getFullYear()} ResEdit AI · Built using{" "}
               <a href="https://claude.com/product/claude-code" target="_blank" rel="noopener noreferrer">
                 Claude Code
               </a>
-              , powered by Sonnet 4.6
+              {" "}· Sessions stored with{" "}
+              <a href="https://upstash.com" target="_blank" rel="noopener noreferrer">
+                Upstash
+              </a>
+              {" "}· Hosted on{" "}
+              <a href="https://vercel.com" target="_blank" rel="noopener noreferrer">
+                Vercel
+              </a>
             </p>
           </div>
         </div>

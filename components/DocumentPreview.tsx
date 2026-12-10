@@ -129,12 +129,12 @@ export default function DocumentPreview({
             onClick={requestHome}
             className="flex items-center gap-2.5 rounded-lg -ml-1 px-1 py-1 hover:bg-white/[0.06] transition-colors"
             title="Upload another resume"
-            aria-label="ResEdit home: upload another resume"
+            aria-label="ResEdit AI home: upload another resume"
           >
             <span className="w-[30px] h-[30px] rounded-lg bg-rs-accent text-rs-accent-ink flex items-center justify-center">
               <FileText className="w-[17px] h-[17px]" />
             </span>
-            <span className="text-[17px] font-medium tracking-tight">ResEdit</span>
+            <span className="text-[17px] font-medium tracking-tight">ResEdit AI</span>
           </button>
           <div className="hidden md:block w-px h-5 bg-rs-line" />
           <span className="hidden md:inline text-sm text-rs-muted">Preview</span>
