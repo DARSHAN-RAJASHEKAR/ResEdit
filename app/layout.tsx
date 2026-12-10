@@ -1,13 +1,22 @@
 import type { Metadata } from "next";
-import { Inter } from "next/font/google";
+import { Geist, Geist_Mono } from "next/font/google";
 import Script from "next/script";
 import "./globals.css";
 
-const inter = Inter({ subsets: ["latin"] });
+// The app's type (dealt by the taste skill: Geist + Geist Mono)
+const geist = Geist({ subsets: ["latin"], variable: "--font-geist" });
+const geistMono = Geist_Mono({ subsets: ["latin"], variable: "--font-geist-mono" });
 
 export const metadata: Metadata = {
-  title: "ResEdit AI",
-  description: "Edit your resume with AI assistance",
+  title: "ResEdit AI – AI editor for resumes",
+  description:
+    "Upload your Word resume, ask for changes in plain English and accept each edit before it's applied. Files are deleted after 2 hours.",
+  openGraph: {
+    title: "ResEdit AI – AI editor for resumes",
+    description:
+      "Upload your .docx, ask for changes in plain English and accept each edit before it's applied.",
+    type: "website",
+  },
 };
 
 export default function RootLayout({
@@ -17,7 +26,7 @@ export default function RootLayout({
 }) {
   return (
     <html lang="en">
-      <body className={`${inter.className} h-full antialiased bg-slate-50 text-slate-900`}>
+      <body className={`${geist.className} ${geist.variable} ${geistMono.variable} h-full antialiased bg-black text-white`}>
         {children}
         <Script id="clarity" strategy="afterInteractive">{`
           (function(c,l,a,r,i,t,y){

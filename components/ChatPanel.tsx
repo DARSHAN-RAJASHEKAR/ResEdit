@@ -2,7 +2,8 @@
 
 import { useState, useRef, useEffect } from "react";
 import type { ProposedEdit } from "@/lib/ai";
-import { Sparkles, Send, CheckCircle2, XCircle, Bot, User, CornerDownRight, Check, X, Loader2, Minus } from "lucide-react";
+import { Sparkles, Send, CheckCircle2, XCircle, CornerDownRight, Check, X, Loader2, Minus, AlertTriangle } from "lucide-react";
+import { chatStoreKey, isSessionGone, readJson } from "@/lib/http";
 
 function stripXml(text: string): string {
   if (!text.includes("<")) return text;
@@ -21,7 +22,8 @@ function renderBold(text: string): React.ReactNode[] {
   });
 }
 
-type EditStatus = "pending" | "accepted" | "rejected";
+// "failed": accepted, but the text could not be found in the file, so nothing changed.
+type EditStatus = "pending" | "accepted" | "rejected" | "failed";
 
 interface Message {
   role: "user" | "ai";
@@ -32,17 +34,54 @@ interface Message {
 
 interface Props {
   sessionId: string;
-  onPreviewUpdate: (html: string) => void;
+  expired?: boolean;
+  onPreviewUpdate: (html: string, changedTexts?: string[]) => void;
+  onActivity?: () => void;
+  onExpired?: () => void;
   onToggleMobile?: () => void;
 }
 
-export default function ChatPanel({ sessionId, onPreviewUpdate, onToggleMobile }: Props) {
-  const [messages, setMessages] = useState<Message[]>([
-    {
-      role: "ai",
-      text: 'Your resume is loaded! Tell me what you\'d like to improve — e.g. "Make my summary more impactful" or "Strengthen the bullet points in my latest job".',
-    },
-  ]);
+const WELCOME: Message = {
+  role: "ai",
+  text: "Your resume is loaded. Tell me what to change, or ask me to review it.",
+};
+
+// Shown under the welcome message until the first request.
+// `command` is what the AI receives; `label` is what the chip and the chat show.
+const KEEP_FACTS = "Keep every fact, number, skill and date as it is, and don't add anything new.";
+const STARTERS = [
+  { label: "Review my resume", command: "Review my resume" },
+  { label: "Shorten my summary", command: "Shorten my summary" },
+  { label: "Fix grammar and spelling", command: "Fix grammar and spelling" },
+  { label: "Make it sound more professional", command: `Make my resume sound more professional: replace casual or informal wording with a clear, formal workplace tone. ${KEEP_FACTS}` },
+  { label: "Make my bullet points clearer", command: `Make my bullet points clearer and easier to scan. ${KEEP_FACTS}` },
+];
+
+const EXPIRED_TEXT =
+  "Your session has ended: files are deleted after 2 hours without changes. Upload your resume again to keep editing.";
+
+function loadMessages(sessionId: string): Message[] {
+  try {
+    const raw = sessionStorage.getItem(chatStoreKey(sessionId));
+    if (raw) {
+      const saved = JSON.parse(raw) as Message[];
+      // The first message is always the welcome; show its current wording.
+      if (Array.isArray(saved) && saved.length) return [WELCOME, ...saved.slice(1)];
+    }
+  } catch {}
+  return [WELCOME];
+}
+
+export default function ChatPanel({
+  sessionId,
+  expired = false,
+  onPreviewUpdate,
+  onActivity,
+  onExpired,
+  onToggleMobile,
+}: Props) {
+  // The chat is kept for this tab, so a refresh doesn't lose it.
+  const [messages, setMessages] = useState<Message[]>(() => loadMessages(sessionId));
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -50,7 +89,17 @@ export default function ChatPanel({ sessionId, onPreviewUpdate, onToggleMobile }
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
+    try {
+      sessionStorage.setItem(chatStoreKey(sessionId), JSON.stringify(messages));
+    } catch {}
+  }, [messages, sessionId]);
+
+  function sessionEnded() {
+    onExpired?.();
+    setMessages((prev) =>
+      prev[prev.length - 1]?.text === EXPIRED_TEXT ? prev : [...prev, { role: "ai", text: EXPIRED_TEXT }]
+    );
+  }
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -77,25 +126,38 @@ export default function ChatPanel({ sessionId, onPreviewUpdate, onToggleMobile }
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ sessionId, edits }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Failed to apply edits");
+      const data = await readJson<{ htmlPreview: string; results: { id: string; applied: boolean }[] }>(res);
+      if (isSessionGone(res, data)) {
+        sessionEnded();
+        return;
+      }
+      if (!res.ok || !data.results) throw new Error(data.error || "The edit couldn't be applied. Try again.");
+      onActivity?.();
 
-      onPreviewUpdate(data.htmlPreview);
+      // Mark each edit by what the server really did, not by what was asked.
+      const results = data.results;
+      const states: Record<string, EditStatus> = {};
+      edits.forEach((e) => {
+        states[e.id] = results.find((r) => r.id === e.id)?.applied ? "accepted" : "failed";
+      });
+      updateEditStates(msgIndex, states);
 
-      const acceptedStates: Record<string, EditStatus> = {};
-      edits.forEach((e) => (acceptedStates[e.id] = "accepted"));
-      updateEditStates(msgIndex, acceptedStates);
-
-      const appliedCount = data.results.filter((r: { applied: boolean }) => r.applied).length;
-      const skippedCount = data.results.length - appliedCount;
+      const appliedCount = results.filter((r) => r.applied).length;
+      const skippedCount = results.length - appliedCount;
+      if (appliedCount > 0 && data.htmlPreview !== undefined) {
+        const changed = edits
+          .filter((e) => states[e.id] === "accepted")
+          .map((e) => stripXml(e.replacement).replace(/\*\*/g, ""));
+        onPreviewUpdate(data.htmlPreview, changed);
+      }
 
       setMessages((prev) => [
         ...prev,
         {
           role: "ai",
           text: appliedCount > 0
-            ? `Applied ${appliedCount} change${appliedCount > 1 ? "s" : ""}${skippedCount > 0 ? ` (${skippedCount} could not be matched)` : ""}. Preview updated.`
-            : "Could not match the proposed text. Try rephrasing your command.",
+            ? `Applied ${appliedCount} change${appliedCount > 1 ? "s" : ""}${skippedCount > 0 ? `. ${skippedCount} couldn't be applied because the text wasn't found in your file` : ""}. Preview updated.`
+            : "Nothing changed: the text to replace wasn't found in your file. Try asking again in different words.",
         },
       ]);
     } catch (e) {
@@ -140,12 +202,17 @@ export default function ChatPanel({ sessionId, onPreviewUpdate, onToggleMobile }
     ]);
   }
 
-  async function sendCommand() {
+  function sendCommand() {
     const command = input.trim();
-    if (!command || loading) return;
-
+    if (!command) return;
     setInput("");
-    setMessages((prev) => [...prev, { role: "user", text: command }]);
+    runCommand(command, { role: "user", text: command });
+  }
+
+  /** Sends a request to the AI. `shown` is how the request appears in the chat. */
+  async function runCommand(command: string, shown: Message) {
+    if (loading || expired) return;
+    setMessages((prev) => [...prev, shown]);
     setLoading(true);
 
     try {
@@ -154,22 +221,28 @@ export default function ChatPanel({ sessionId, onPreviewUpdate, onToggleMobile }
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ sessionId, command }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Failed to get suggestions");
+      const data = await readJson<{ type: "answer" | "edits"; text: string; edits: ProposedEdit[] }>(res);
+      if (isSessionGone(res, data)) {
+        sessionEnded();
+        return;
+      }
+      if (!res.ok || !data.type) throw new Error(data.error || "ResEdit couldn't answer that. Try again.");
+      onActivity?.();
 
       if (data.type === "answer") {
-        setMessages((prev) => [...prev, { role: "ai", text: data.text }]);
+        setMessages((prev) => [...prev, { role: "ai", text: data.text ?? "" }]);
       } else if (!data.edits || data.edits.length === 0) {
         setMessages((prev) => [...prev, { role: "ai", text: "No changes are needed for that request." }]);
       } else {
         const initialStates: Record<string, EditStatus> = {};
-        data.edits.forEach((e: ProposedEdit) => (initialStates[e.id] = "pending"));
+        const proposed = data.edits;
+        proposed.forEach((e) => (initialStates[e.id] = "pending"));
         setMessages((prev) => [
           ...prev,
           {
             role: "ai",
-            text: `I found ${data.edits.length} change${data.edits.length > 1 ? "s" : ""} to make. Review them below:`,
-            edits: data.edits,
+            text: `I found ${proposed.length} change${proposed.length > 1 ? "s" : ""} to make. Review them below:`,
+            edits: proposed,
             editStates: initialStates,
           },
         ]);
@@ -184,30 +257,36 @@ export default function ChatPanel({ sessionId, onPreviewUpdate, onToggleMobile }
     }
   }
 
+  const btnPrimary =
+    "inline-flex items-center justify-center gap-2 rounded-[10px] bg-rs-accent text-rs-accent-ink font-medium transition hover:-translate-y-px hover:brightness-105 active:translate-y-0 active:scale-[0.98] disabled:opacity-40 disabled:pointer-events-none";
+  const btnQuiet =
+    "inline-flex items-center justify-center gap-2 rounded-[10px] bg-white/[0.08] text-rs-ink font-medium transition hover:bg-white/[0.14] active:scale-[0.98] disabled:opacity-40 disabled:pointer-events-none";
+
   return (
-    <div className="flex flex-col h-full bg-white border-l border-slate-200 relative shadow-[-4px_0_24px_rgba(0,0,0,0.02)]">
+    <div className="flex flex-col h-full bg-rs-surface text-rs-ink border-l border-rs-line relative">
       {/* Header */}
-      <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between bg-white/80 backdrop-blur-md sticky top-0 z-10">
-        <div className="flex items-center gap-3">
-          <div className="w-8 h-8 rounded-full bg-blue-100 flex items-center justify-center">
-            <Sparkles className="w-4 h-4 text-blue-600" />
+      <div className="px-5 py-4 border-b border-rs-line flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-rs-accent text-rs-accent-ink flex items-center justify-center shrink-0">
+            <Sparkles className="w-4 h-4" />
           </div>
-          <div>
-            <h2 className="text-sm font-semibold text-slate-800">ResEdit AI</h2>
-            <p className="text-xs text-slate-500">Your personal career coach</p>
+          <div className="min-w-0">
+            <h2 className="text-sm font-medium tracking-tight">ResEdit AI</h2>
+            <p className="text-xs text-rs-muted truncate">Ask for changes in plain English</p>
           </div>
         </div>
         {/* Minimize button — mobile only */}
         <button
-          className="md:hidden w-8 h-8 flex items-center justify-center rounded-full bg-slate-100 hover:bg-slate-200 text-slate-500 transition-colors"
+          className="md:hidden w-8 h-8 shrink-0 flex items-center justify-center rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-rs-muted transition-colors"
           onClick={onToggleMobile}
+          aria-label="Minimize chat"
         >
           <Minus className="w-4 h-4" />
         </button>
       </div>
 
       {/* Chat History */}
-      <div className="flex-1 overflow-y-auto p-6 space-y-8 scroll-smooth">
+      <div className="flex-1 overflow-y-auto px-5 py-6 space-y-6">
         {messages.map((msg, i) => {
           const edits = msg.edits ?? [];
           const states = msg.editStates ?? {};
@@ -216,153 +295,155 @@ export default function ChatPanel({ sessionId, onPreviewUpdate, onToggleMobile }
           const isAI = msg.role === "ai";
 
           return (
-            <div key={i} className={`flex gap-4 ${isAI ? "flex-row" : "flex-row-reverse"}`}>
-              {/* Avatar */}
-              <div className="flex-shrink-0">
-                <div className={`w-8 h-8 rounded-full flex items-center justify-center ${isAI ? 'bg-indigo-50 border border-indigo-100' : 'bg-slate-900'}`}>
-                  {isAI ? <Bot className="w-4 h-4 text-indigo-600" /> : <User className="w-4 h-4 text-white" />}
+            <div key={i} className={`flex flex-col ${isAI ? "items-start" : "items-end"}`}>
+              {msg.text && (
+                <div
+                  className={`max-w-[88%] px-4 py-3 text-sm leading-relaxed whitespace-pre-line ${
+                    isAI
+                      ? "bg-rs-surface2 border border-rs-line text-rs-ink rounded-2xl rounded-tl-md"
+                      : "bg-rs-accent text-rs-accent-ink font-medium rounded-2xl rounded-br-md"
+                  }`}
+                >
+                  {isAI ? renderBold(msg.text) : msg.text}
                 </div>
-              </div>
+              )}
 
-              {/* Message Bubble */}
-              <div className={`flex flex-col ${isAI ? "items-start" : "items-end"} max-w-[85%]`}>
-                {msg.text && (
-                  <div className={`px-4 py-3 rounded-2xl shadow-sm text-sm leading-relaxed ${isAI ? 'bg-white border border-slate-200 text-slate-700 rounded-tl-sm' : 'bg-slate-900 text-white rounded-tr-sm'}`}>
-                    {isAI ? renderBold(msg.text) : msg.text}
-                  </div>
-                )}
+              {/* Starter suggestions, until the first request */}
+              {i === 0 && messages.length === 1 && !expired && (
+                <div className="mt-3 flex flex-wrap gap-2">
+                  {STARTERS.map(({ label, command }) => (
+                    <button
+                      key={label}
+                      onClick={() => runCommand(command, { role: "user", text: label })}
+                      disabled={loading}
+                      className="px-3.5 h-9 text-xs text-rs-ink border border-rs-line hover:border-rs-muted/60 hover:bg-white/[0.04] rounded-full transition-colors"
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              )}
 
-                {/* Edits UI */}
-                {edits.length > 0 && (
-                  <div className="mt-3 w-full space-y-4">
-                    {edits.map((edit) => {
-                      const status = states[edit.id] ?? "pending";
-                      const isAccepted = status === "accepted";
-                      const isRejected = status === "rejected";
-                      const isPending = status === "pending";
+              {/* Edits UI */}
+              {edits.length > 0 && (
+                <div className="mt-3 w-full space-y-3">
+                  {edits.map((edit) => {
+                    const status = states[edit.id] ?? "pending";
+                    const isAccepted = status === "accepted";
+                    const isRejected = status === "rejected";
+                    const isFailed = status === "failed";
+                    const isPending = status === "pending";
 
-                      return (
-                        <div
-                          key={edit.id}
-                          className={`border rounded-2xl overflow-hidden transition-all duration-300 ${isRejected ? "opacity-50 grayscale" : "shadow-sm"
-                            } ${isAccepted ? "border-green-200 bg-green-50/50" : "border-slate-200 bg-white"
-                            }`}
-                        >
-                          <div className={`px-4 py-2.5 border-b flex items-center justify-between ${isAccepted ? 'border-green-200/50 bg-green-100/50' : 'border-slate-100 bg-slate-50'}`}>
-                            <span className="text-[11px] font-bold text-slate-500 tracking-wider uppercase">
-                              {edit.section}
-                            </span>
-                            {isAccepted && <span className="flex items-center gap-1 text-[11px] text-green-600 font-bold uppercase"><CheckCircle2 className="w-3.5 h-3.5" /> Applied</span>}
-                            {isRejected && <span className="flex items-center gap-1 text-[11px] text-slate-400 font-bold uppercase"><XCircle className="w-3.5 h-3.5" /> Discarded</span>}
-                          </div>
-
-                          <div className="p-4 space-y-3">
-                            {edit.operation === "insert_after" ? (
-                              <>
-                                <div className="relative pl-4 border-l-2 border-slate-200">
-                                  <p className="text-xs text-slate-400 font-medium mb-1">Insert after</p>
-                                  <p className="text-sm text-slate-500 bg-slate-50 p-2 rounded-md italic">
-                                    {renderBold(stripXml(edit.original))}
-                                  </p>
-                                </div>
-                                <div className="relative pl-4 border-l-2 border-blue-400">
-                                  <span className="absolute -left-2 -top-1 w-4 h-4 rounded-full bg-blue-100 text-blue-600 flex items-center justify-center text-[10px] font-bold">+</span>
-                                  <p className="text-xs text-blue-600 font-medium mb-1">New line</p>
-                                  <p className="text-sm text-slate-900 font-medium bg-blue-50/50 p-2 rounded-md">
-                                    {renderBold(stripXml(edit.replacement))}
-                                  </p>
-                                </div>
-                              </>
-                            ) : (
-                              <>
-                                <div className="relative pl-4 border-l-2 border-red-200">
-                                  <span className="absolute -left-2 -top-1 w-4 h-4 rounded-full bg-red-100 text-red-500 flex items-center justify-center text-[10px]"><X className="w-2.5 h-2.5" /></span>
-                                  <p className="text-sm text-slate-600 bg-red-50/50 p-2 rounded-md">
-                                    {renderBold(stripXml(edit.original))}
-                                  </p>
-                                </div>
-                                <div className="relative pl-4 border-l-2 border-green-400">
-                                  <span className="absolute -left-2 -top-1 w-4 h-4 rounded-full bg-green-100 text-green-600 flex items-center justify-center"><Check className="w-3 h-3" /></span>
-                                  <p className="text-sm text-slate-900 font-medium bg-green-50/50 p-2 rounded-md">
-                                    {renderBold(stripXml(edit.replacement))}
-                                  </p>
-                                </div>
-                              </>
-                            )}
-                            <div className="flex items-start gap-2 pt-2 text-slate-500">
-                              <CornerDownRight className="w-4 h-4 shrink-0 text-indigo-400" />
-                              <p className="text-xs italic leading-tight">{edit.reason}</p>
-                            </div>
-
-                            {isPending && (
-                              <div className="flex gap-2 pt-3 mt-3 border-t border-slate-100">
-                                <button
-                                  onClick={() => acceptOne(edit, i)}
-                                  disabled={loading}
-                                  className="flex-1 flex items-center justify-center gap-2 py-2 bg-slate-900 text-white text-xs font-semibold rounded-xl hover:bg-slate-800 disabled:opacity-50 transition-all active:scale-95"
-                                >
-                                  <Check className="w-3.5 h-3.5" /> Accept
-                                </button>
-                                <button
-                                  onClick={() => rejectOne(edit.id, i)}
-                                  disabled={loading}
-                                  className="flex-1 flex items-center justify-center gap-2 py-2 bg-slate-100 text-slate-600 text-xs font-semibold rounded-xl hover:bg-slate-200 disabled:opacity-50 transition-all active:scale-95"
-                                >
-                                  <X className="w-3.5 h-3.5" /> Reject
-                                </button>
-                              </div>
-                            )}
-                          </div>
+                    return (
+                      <div
+                        key={edit.id}
+                        className={`rounded-2xl border bg-rs-surface2 p-4 space-y-3 transition-opacity duration-300 ${
+                          isRejected ? "opacity-50" : ""
+                        } ${isAccepted ? "border-rs-new/35" : isFailed ? "border-amber-400/40" : "border-rs-line"}`}
+                      >
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="text-rs-muted font-medium">{edit.section}</span>
+                          {isAccepted && <span className="flex items-center gap-1 text-rs-new font-medium"><CheckCircle2 className="w-3.5 h-3.5" /> Applied</span>}
+                          {isRejected && <span className="flex items-center gap-1 text-rs-muted font-medium"><XCircle className="w-3.5 h-3.5" /> Discarded</span>}
+                          {isFailed && <span className="flex items-center gap-1 text-amber-300 font-medium"><AlertTriangle className="w-3.5 h-3.5" /> Not applied</span>}
                         </div>
-                      );
-                    })}
 
-                    {!allResolved && pendingEdits.length > 0 && (
-                      <div className="flex gap-2 pt-2">
-                        <button
-                          onClick={() => acceptAllPending(msg, i)}
-                          disabled={loading}
-                          className="flex-1 py-2.5 bg-indigo-600 text-white text-sm font-semibold rounded-xl hover:bg-indigo-700 shadow-sm shadow-indigo-200 disabled:opacity-50 transition-all active:scale-95"
-                        >
-                          Accept All {pendingEdits.length}
-                        </button>
-                        <button
-                          onClick={() => rejectAllPending(msg, i)}
-                          disabled={loading}
-                          className="flex-1 py-2.5 bg-white border border-slate-200 text-slate-600 text-sm font-semibold rounded-xl hover:bg-slate-50 disabled:opacity-50 transition-all active:scale-95"
-                        >
-                          Reject All
-                        </button>
+                        {edit.operation === "insert_after" ? (
+                          <>
+                            <p className="text-sm text-rs-muted bg-white/[0.05] px-3 py-2 rounded-lg">
+                              <span className="block text-xs mb-0.5">Insert after</span>
+                              {renderBold(stripXml(edit.original))}
+                            </p>
+                            <p className="text-sm text-rs-new bg-[rgb(120_230_120/0.13)] px-3 py-2 rounded-lg">
+                              <span className="block text-xs mb-0.5 opacity-80">New line</span>
+                              {renderBold(stripXml(edit.replacement))}
+                            </p>
+                          </>
+                        ) : (
+                          <>
+                            <p className="text-sm text-rs-old bg-[rgb(255_96_80/0.12)] px-3 py-2 rounded-lg line-through decoration-rs-old/60">
+                              {renderBold(stripXml(edit.original))}
+                            </p>
+                            <p className="text-sm text-rs-new bg-[rgb(120_230_120/0.13)] px-3 py-2 rounded-lg">
+                              {renderBold(stripXml(edit.replacement))}
+                            </p>
+                          </>
+                        )}
+                        <div className="flex items-start gap-2 text-rs-muted">
+                          <CornerDownRight className="w-4 h-4 shrink-0 mt-0.5" />
+                          <p className="text-xs leading-snug">{edit.reason}</p>
+                        </div>
+
+                        {isFailed && (
+                          <p className="text-xs text-amber-200 bg-amber-400/10 rounded-lg px-3 py-2">
+                            This text wasn&apos;t found in your file, so nothing changed. Ask again in different words.
+                          </p>
+                        )}
+
+                        {isPending && !expired && (
+                          <div className="flex gap-2 pt-1">
+                            <button
+                              onClick={() => acceptOne(edit, i)}
+                              disabled={loading}
+                              className="flex-1 inline-flex items-center justify-center gap-1.5 h-9 rounded-lg bg-white text-black text-xs font-medium transition hover:-translate-y-px active:translate-y-0 active:scale-[0.98] disabled:opacity-40"
+                            >
+                              <Check className="w-3.5 h-3.5" /> Accept
+                            </button>
+                            <button
+                              onClick={() => rejectOne(edit.id, i)}
+                              disabled={loading}
+                              className={`${btnQuiet} flex-1 h-9 rounded-lg text-xs`}
+                            >
+                              <X className="w-3.5 h-3.5" /> Reject
+                            </button>
+                          </div>
+                        )}
                       </div>
-                    )}
-                  </div>
-                )}
-              </div>
+                    );
+                  })}
+
+                  {!allResolved && pendingEdits.length > 1 && !expired && (
+                    <div className="flex gap-2 pt-1">
+                      <button
+                        onClick={() => acceptAllPending(msg, i)}
+                        disabled={loading}
+                        className={`${btnPrimary} flex-1 h-10 text-sm`}
+                      >
+                        Accept all {pendingEdits.length}
+                      </button>
+                      <button
+                        onClick={() => rejectAllPending(msg, i)}
+                        disabled={loading}
+                        className={`${btnQuiet} flex-1 h-10 text-sm`}
+                      >
+                        Reject all
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           );
         })}
 
         {loading && (
-          <div className="flex gap-4">
-            <div className="flex-shrink-0">
-              <div className="w-8 h-8 rounded-full bg-indigo-50 border border-indigo-100 flex items-center justify-center">
-                <Bot className="w-4 h-4 text-indigo-600" />
-              </div>
-            </div>
-            <div className="bg-white border border-slate-200 px-4 py-3 rounded-2xl rounded-tl-sm shadow-sm flex items-center gap-2">
-              <Loader2 className="w-4 h-4 text-indigo-500 animate-spin" />
-              <span className="text-sm text-slate-500">Analyzing resume...</span>
+          <div className="flex">
+            <div className="bg-rs-surface2 border border-rs-line px-4 py-3 rounded-2xl rounded-tl-md flex items-center gap-2" role="status">
+              <Loader2 className="w-4 h-4 text-rs-accent animate-spin" />
+              <span className="text-sm text-rs-muted">Reading your resume…</span>
             </div>
           </div>
         )}
 
-        <div ref={bottomRef} className="h-4" />
+        <div ref={bottomRef} className="h-2" />
       </div>
 
       {/* Input Area */}
-      <div className="p-4 bg-white/80 backdrop-blur-md border-t border-slate-100">
-        <div className="relative flex items-end gap-2 bg-slate-50 border border-slate-200 rounded-2xl p-2 focus-within:ring-2 focus-within:ring-indigo-500/20 focus-within:border-indigo-500 transition-all shadow-inner">
+      <div className="p-4 border-t border-rs-line">
+        <div className="flex items-end gap-2 bg-rs-surface2 border border-rs-line rounded-2xl p-2 focus-within:border-rs-accent/60 transition-colors">
+          <label htmlFor="chat-input" className="sr-only">Ask ResEdit for a change</label>
           <textarea
+            id="chat-input"
             ref={textareaRef}
             value={input}
             onChange={(e) => setInput(e.target.value)}
@@ -372,22 +453,23 @@ export default function ChatPanel({ sessionId, onPreviewUpdate, onToggleMobile }
                 sendCommand();
               }
             }}
-            placeholder="E.g. Make my summary more impactful..."
+            placeholder={expired ? "Session ended. Upload your resume again." : "Ask for a change, e.g. Shorten my summary"}
             rows={1}
-            disabled={loading}
-            className="flex-1 resize-none bg-transparent px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none disabled:opacity-50 overflow-y-auto"
+            disabled={loading || expired}
+            className="flex-1 resize-none bg-transparent px-3 py-2 text-sm text-rs-ink placeholder:text-rs-muted/70 focus:outline-none disabled:opacity-50 overflow-y-auto"
             style={{ minHeight: "40px", maxHeight: "192px" }}
           />
           <button
             onClick={sendCommand}
-            disabled={loading || !input.trim()}
-            className="p-2.5 rounded-xl bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-40 disabled:hover:bg-indigo-600 transition-colors flex-shrink-0 mb-0.5"
+            disabled={loading || expired || !input.trim()}
+            aria-label="Send"
+            className={`${btnPrimary} w-10 h-10 shrink-0`}
           >
-            <Send className="w-4 h-4 ml-0.5" />
+            <Send className="w-4 h-4" />
           </button>
         </div>
-        <p className="text-[10px] font-medium text-slate-400 text-center mt-3 uppercase tracking-wider">
-          AI can make mistakes. Review edits carefully.
+        <p className="text-[11px] text-rs-muted/80 text-center mt-2.5">
+          AI can make mistakes. Read each edit before you accept it.
         </p>
       </div>
     </div>
