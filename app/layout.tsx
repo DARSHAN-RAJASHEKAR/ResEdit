@@ -31,7 +31,7 @@ export const metadata: Metadata = {
   },
 };
 
-const GTM_ID = "GTM-5CWFP6TN";
+const GTM_ID = "GTM-5LSRHSW9";
 
 // Tells search engines what ResEdit AI is, so a search for the name can show it as an app.
 const structuredData = {
